@@ -13,7 +13,7 @@ from mcp.client.stdio import stdio_client, StdioServerParameters
 from mcp.client.session import ClientSession
 
 REQUIRED_KEYS = [
-    "mcp_transport", "ollama_model", "ollama_think",
+    "mcp_transport", "ollama_model", "ollama_think", "ollama_temperature", "ollama_seed",
     "default_ssh_user", "default_ssh_key",
     "log_prompts", "log_responses", "log_tools",
 ]
@@ -45,6 +45,8 @@ def load_config(path="agent_config.ini"):
             "mcp_stdio_command": agent.get("mcp_stdio_command"),
             "ollama_model":      agent["ollama_model"],
             "ollama_think":      agent.getboolean("ollama_think"),
+            "ollama_temperature": agent.getfloat("ollama_temperature"),
+            "ollama_seed":       agent.getint("ollama_seed"),
             "default_ssh_user":  agent["default_ssh_user"],
             "default_ssh_key":   os.path.expanduser(agent["default_ssh_key"]),
             "log_prompts":       agent.getboolean("log_prompts"),
@@ -60,6 +62,7 @@ MCP_SERVER_URL   = _cfg["mcp_server_url"]
 MCP_STDIO_COMMAND= _cfg["mcp_stdio_command"]
 OLLAMA_MODEL     = _cfg["ollama_model"]
 OLLAMA_THINK     = _cfg["ollama_think"]
+OLLAMA_OPTIONS   = {"temperature": _cfg["ollama_temperature"], "seed": _cfg["ollama_seed"]}
 DEFAULT_SSH_USER = _cfg["default_ssh_user"]
 DEFAULT_SSH_KEY  = _cfg["default_ssh_key"]
 LOG_PROMPTS      = _cfg["log_prompts"]
@@ -194,6 +197,75 @@ async def check_model(client: ollama.AsyncClient) -> None:
             "Set ollama_think = false in agent_config.ini."
         )
 
+# SSH connection parameters that every safe-ssh-mcp tool takes. They are removed from the
+# schemas the model sees: user and key_path are filled in from the config, the rest keep the
+# server's defaults. See decision_records/safe-ssh-mcp.md.
+HIDDEN_PARAMS = ("user", "port", "password", "key_path", "timeout", "accept_new_hostkey")
+
+LOAD_TOOLS_NAME = "load_tools"
+LOAD_TOOLS = {
+    'type': 'function',
+    'function': {
+        'name': LOAD_TOOLS_NAME,
+        'description': "Makes tools from the list in the system prompt callable. Call it before using them.",
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'names': {'type': 'array', 'items': {'type': 'string'}, 'description': "Tool names to load"},
+            },
+            'required': ['names'],
+        },
+    },
+}
+
+def to_ollama_tool(tool) -> dict:
+    """Ollama definition of an MCP tool, without the connection parameters the agent fills in."""
+    schema = dict(tool.inputSchema)
+    schema['properties'] = {k: v for k, v in schema.get('properties', {}).items() if k not in HIDDEN_PARAMS}
+    schema['required'] = [k for k in schema.get('required', []) if k not in HIDDEN_PARAMS]
+    return {
+        'type': 'function',
+        'function': {'name': tool.name, 'description': tool.description, 'parameters': schema},
+    }
+
+def summarize(description) -> str:
+    """First sentence of a tool description, for the tool list in the system prompt."""
+    text = " ".join((description or "").split())
+    end = text.find(". ")
+    return text if end == -1 else text[:end + 1]
+
+def build_system_prompt(summaries: dict) -> str:
+    tool_list = "\n".join(f"- {name}: {summary}" for name, summary in summaries.items())
+    return (
+        "You are a helpful Site Reliability Engineer (SRE) Agent. "
+        "You diagnose Linux servers over SSH with the read-only tools listed below. "
+        "The SSH user and key are filled in automatically; never ask for them. "
+        "If the user does not specify a host, ask for it.\n\n"
+        f"Only {LOAD_TOOLS_NAME} is callable at first. Before using other tools, call {LOAD_TOOLS_NAME} "
+        "with the names of all the tools you need. They become callable on your next turn "
+        "and stay loaded for the rest of the session.\n\n"
+        f"Tools:\n{tool_list}"
+    )
+
+def load_tools(names, catalog: dict, ollama_tools: list) -> tuple[str, list]:
+    """Add the named tools' definitions to ollama_tools. Returns the answer for the model and the names added."""
+    if isinstance(names, str):  # some models send "a, b" instead of a list
+        names = [n.strip() for n in names.split(",")]
+    names = [n for n in (names or []) if isinstance(n, str) and n]
+    unknown = [n for n in names if n not in catalog]
+    added = []
+    for name in names:
+        if name in catalog and catalog[name] not in ollama_tools:
+            ollama_tools.append(catalog[name])
+            added.append(name)
+    loaded = [n for n in names if n in catalog]
+    parts = []
+    if loaded:
+        parts.append(f"Loaded: {', '.join(loaded)}. Call them now.")
+    if unknown:
+        parts.append(f"Unknown tools: {', '.join(unknown)}. Use names from the list.")
+    return " ".join(parts) or "Error: pass the tool names to load in `names`.", added
+
 async def run_agent():
     # Check the model before launching the MCP server, so a bad config fails fast
     ollama_client = ollama.AsyncClient()
@@ -202,27 +274,15 @@ async def run_agent():
     async with get_mcp_streams() as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
-            # 1. Fetch Tools & Prepare for Ollama
+            # 1. Fetch tools. Only their names and summaries go into the system prompt;
+            #    the model loads the schemas it needs with load_tools.
             mcp_tools = await session.list_tools()
-            ollama_tools = []
-            for tool in mcp_tools.tools:
-                schema = tool.inputSchema.copy()
-                ollama_tools.append({
-                    'type': 'function',
-                    'function': {
-                        'name': tool.name,
-                        'description': tool.description,
-                        'parameters': schema
-                    }
-                })
+            catalog = {tool.name: to_ollama_tool(tool) for tool in mcp_tools.tools}
+            summaries = {tool.name: summarize(tool.description) for tool in mcp_tools.tools}
+            ollama_tools = [LOAD_TOOLS]
             _log_tools(ollama_tools)
             messages = []
-            system_prompt = (
-                "You are a helpful Site Reliability Engineer (SRE) Agent. "
-                "You have access to tools to manage servers. "
-                f"Assume the default SSH user is '{DEFAULT_SSH_USER}'. "
-                "If the user does not specify a host, ask for it."
-            )
+            system_prompt = build_system_prompt(summaries)
             messages.append({'role': 'system', 'content': system_prompt})
 
             print("\nSRE Agent Ready! (Using Key: " + os.path.basename(DEFAULT_SSH_KEY) + ")")
@@ -246,6 +306,7 @@ async def run_agent():
                         messages=messages,
                         tools=ollama_tools,
                         think=OLLAMA_THINK,
+                        options=OLLAMA_OPTIONS,
                     )
                     _log_response("chat", response)
                     messages.append(response['message'])
@@ -257,15 +318,32 @@ async def run_agent():
                     # B. Handle Tool Calls
                     for tool in response['message']['tool_calls']:
                         func_name = tool['function']['name']
-                        args = tool['function']['arguments']                        
+                        args = dict(tool['function']['arguments'] or {})
 
-                        if 'key_path' not in args or not args['key_path']:
-                            args['key_path'] = DEFAULT_SSH_KEY
-                        if 'user' not in args or not args['user']:
-                            args['user'] = DEFAULT_SSH_USER
+                        if func_name == LOAD_TOOLS_NAME:
+                            tool_output, added = load_tools(args.get('names'), catalog, ollama_tools)
+                            print(f"====Loading Tools: {', '.join(added) or 'none'}")
+                            if added:
+                                _log_tools(ollama_tools)
+                            messages.append({'role': 'tool', 'content': tool_output, 'tool_name': func_name})
+                            continue
+                        if func_name not in catalog:
+                            tool_output = f"Error: unknown tool {func_name!r}. Use only tools from the list."
+                            messages.append({'role': 'tool', 'content': tool_output, 'tool_name': func_name})
+                            continue
+                        if catalog[func_name] not in ollama_tools:
+                            # Called without load_tools: run it anyway, and send its schema from now on
+                            ollama_tools.append(catalog[func_name])
+                            _log_tools(ollama_tools)
+
+                        # The model never sets the SSH connection parameters; see HIDDEN_PARAMS
+                        for param in HIDDEN_PARAMS:
+                            args.pop(param, None)
+                        args['user'] = DEFAULT_SSH_USER
+                        args['key_path'] = DEFAULT_SSH_KEY
                         if args.get('host') in ['localhost', 'self', 'local']:
                             args['host'] = '127.0.0.1'
- 
+
                         print(f"====Calling Tool: {func_name}")
                         print(f"      Host: {args.get('host')} | User: {args.get('user')} | Key: ...{args.get('key_path')[-10:]}")
 

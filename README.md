@@ -21,16 +21,21 @@ exists and supports tool calling (and thinking, if enabled), and exits with a cl
 message otherwise.
 
 ## Example session
-The model picks the tools itself; the agent fills in the SSH user and key from the config.
+The model picks the tools itself. It first sees only their names and one-line summaries,
+and loads the full definitions of the ones it needs. The agent fills in the SSH user and
+key from the config; the model can't set them
+(see [decision_records/safe-ssh-mcp.md](decision_records/safe-ssh-mcp.md)).
 
 ```text
 $ uv run agent.py
-🚀 Launching via STDIO: uvx safe-ssh-mcp@0.1.15 --transport stdio
+🚀 Launching via STDIO: uvx safe-ssh-mcp@0.2.3 --transport stdio
 
 SRE Agent Ready! (Using Key: id_rsa)
 Type 'exit', or press Ctrl+C / Ctrl+D to quit.
 
 You: check CPU consumption and load average on server.example.com
+   (Thinking...)
+====Loading Tools: get_ps_aux_top_cpu_consumers, get_top, get_uptime
    (Thinking...)
 ====Calling Tool: get_ps_aux_top_cpu_consumers
       Host: server.example.com | User: root | Key: ...ssh/id_rsa
@@ -76,11 +81,14 @@ The answer is printed as Markdown; rendered, it looks like this:
 >
 > Would you like me to look deeper into that process or check its logs?
 
-This run took about 3 minutes from question to answer with `qwen3.8:27b-mlx` on an
-M1 Max (64 GB), mostly spent on the model reading its input (tool definitions plus
-the full `top` output, ~10k tokens).  
-Replaying the same session with the
-**mixture-of-experts** `qwen3.6:35b-a3b` took about 45 seconds.
+With `qwen3.8:27b-mlx` on an M1 Max (64 GB), a session like this one takes about
+3 minutes from question to answer: ~95 s reading input and ~50–70 s writing output,
+over three model calls. Tool definitions are loaded only when needed and `get_top` is
+cut to 30 lines, so the last call reads only ~6.3k tokens; the dense model is just slow
+at both reading and writing.  
+The **mixture-of-experts** `qwen3.6:35b-a3b` answers the same question in about
+35 seconds, ~12 s of it loading the model. It skips `get_top` (it calls
+`get_ps_aux_top_cpu_consumers` and `get_uptime`) and still finds the runaway process.
 
 ## Configuration
 Everything lives in `agent_config.ini`. Every key is required, except that only the
@@ -89,7 +97,8 @@ selected transport needs its own setting (`mcp_stdio_command` or `mcp_server_url
 - `mcp_stdio_command`: how to launch the MCP server (pinned PyPI version, or a local checkout for development)
 - `mcp_server_url`: server URL, used with `sse`
 - `ollama_model`, `ollama_think`: model and whether it reasons before answering
-- `default_ssh_user`, `default_ssh_key`: used when the model doesn't specify them
+- `ollama_temperature`, `ollama_seed`: sampling; `0` and a fixed seed make runs as repeatable as Ollama allows
+- `default_ssh_user`, `default_ssh_key`: used for every host; the model can't change them
 - `log_prompts`, `log_responses`, `log_tools`: write requests and responses to `prompts/`
 
 If the SSH key has a passphrase, export `SSH_KEY_PASSPHRASE` before starting.
