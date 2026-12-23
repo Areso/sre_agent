@@ -13,6 +13,14 @@ Interactive agent: a local Ollama model diagnoses Linux servers over SSH using t
 uv sync
 uv run agent.py
 ```
+
+If the SSH key has a passphrase, enter it before starting, so it doesn't end up in the
+shell history (zsh syntax; in bash use `read -rsp "Passphrase: " SSH_KEY_PASSPHRASE`):
+```zsh
+read -rs "SSH_KEY_PASSPHRASE?Passphrase: "; export SSH_KEY_PASSPHRASE
+uv run agent.py
+```
+
 Then ask, e.g. `check whether example.com is okay: CPU, load, disk, failed units`.
 Quit with `exit`, Ctrl+C or Ctrl+D.
 
@@ -101,7 +109,7 @@ selected transport needs its own setting (`mcp_stdio_command` or `mcp_server_url
 - `default_ssh_user`, `default_ssh_key`: used for every host; the model can't change them
 - `log_prompts`, `log_responses`, `log_tools`: write requests and responses to `prompts/`
 
-If the SSH key has a passphrase, export `SSH_KEY_PASSPHRASE` before starting.
+If the SSH key has a passphrase, set `SSH_KEY_PASSPHRASE` before starting (see [Run](#run)).
 
 ## TODO
 - Migrate to `mcp` 2.x (`Tool.inputSchema` → `Tool.input_schema`).
